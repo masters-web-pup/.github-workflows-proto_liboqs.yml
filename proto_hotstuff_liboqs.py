@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
 """
 Lightweight Multi-Node HETERO-PQ-BFT HotStuff Prototype over liboqs 0.17.0 + Linux ip netns / tc netem.
-Validates: (1) Fault-free ResK3 commits (lazy/dormant reserve), (2) Blame-attested fallback (f killed fast nodes),
-and (3) Live Round-40 Elastic K=4 atomic 3-chain quarantine.
+Validates:
+  (1) Fault-free ResK3 commits (strictly dormant lazy reserve: 0 reserve signatures),
+  (2) Blame-attested fallback under f killed fast validators (TC_fb + lazy reserve trigger),
+  (3) Live Round-40 Elastic K=4 atomic 3-chain quarantine with four algebraically independent families
+      (MAYO-3, ML-DSA-65, SDitH, SLH-DSA-192f) and separate pre-/post-quarantine QC reporting.
 """
-import argparse, csv, ctypes, json, os, socket, struct, subprocess, sys, threading, time
+import argparse
+import csv
+import ctypes
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
 import numpy as np
 
 # ==============================================================================
@@ -23,6 +36,7 @@ class OQS_SIG_STRUCT(ctypes.Structure):
         ("length_signature", ctypes.c_size_t),
     ]
 
+
 class LibOQS:
     def __init__(self, lib_path="/usr/local/lib/liboqs.so"):
         self.lib = ctypes.CDLL(lib_path)
@@ -34,14 +48,26 @@ class LibOQS:
         self.lib.OQS_SIG_new.argtypes = [ctypes.c_char_p]
         self.lib.OQS_SIG_new.restype = ctypes.POINTER(OQS_SIG_STRUCT)
         self.lib.OQS_SIG_free.argtypes = [ctypes.POINTER(OQS_SIG_STRUCT)]
-        self.lib.OQS_SIG_keypair.argtypes = [ctypes.POINTER(OQS_SIG_STRUCT), ctypes.c_char_p, ctypes.c_char_p]
+        self.lib.OQS_SIG_keypair.argtypes = [
+            ctypes.POINTER(OQS_SIG_STRUCT),
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+        ]
         self.lib.OQS_SIG_sign.argtypes = [
-            ctypes.POINTER(OQS_SIG_STRUCT), ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t),
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.POINTER(OQS_SIG_STRUCT),
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
         ]
         self.lib.OQS_SIG_verify.argtypes = [
-            ctypes.POINTER(OQS_SIG_STRUCT), ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.POINTER(OQS_SIG_STRUCT),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
         ]
         self.enabled = [
             self.lib.OQS_SIG_alg_identifier(i).decode()
@@ -58,13 +84,23 @@ class LibOQS:
             for alg in self.enabled:
                 if cand.lower() in alg.lower():
                     return alg
-        raise RuntimeError(f"None of {candidates} enabled in liboqs. Available: {self.enabled[:15]}...")
+        raise RuntimeError(
+            f"None of {candidates} enabled in liboqs. Enabled count={len(self.enabled)}; "
+            f"matching subset={[a for a in self.enabled if any(k in a.lower() for k in ('sdith','mayo','ml-dsa','slh'))]}"
+        )
 
     def new_sig(self, alg_name):
         ptr = self.lib.OQS_SIG_new(alg_name.encode())
         if not ptr:
             raise RuntimeError(f"OQS_SIG_new failed for {alg_name}")
         return ptr
+
+    def alg_sizes(self, alg_name):
+        ptr = self.new_sig(alg_name)
+        pk_len = int(ptr.contents.length_public_key)
+        sig_len = int(ptr.contents.length_signature)
+        self.lib.OQS_SIG_free(ptr)
+        return pk_len, sig_len
 
     def keypair(self, ptr):
         pk = ctypes.create_string_buffer(ptr.contents.length_public_key)
@@ -81,12 +117,14 @@ class LibOQS:
     def verify(self, ptr, msg: bytes, sig: bytes, pk: bytes) -> bool:
         return self.lib.OQS_SIG_verify(ptr, msg, len(msg), sig, len(sig), pk) == 0
 
+
 # ==============================================================================
 # 2. Framed TCP Helpers
 # ==============================================================================
 def send_msg(sock, obj: dict):
     data = json.dumps(obj, separators=(",", ":")).encode()
     sock.sendall(struct.pack("!I", len(data)) + data)
+
 
 def recv_exact(sock, n):
     buf = bytearray()
@@ -97,10 +135,12 @@ def recv_exact(sock, n):
         buf.extend(chunk)
     return bytes(buf)
 
+
 def recv_msg(sock) -> dict:
     hdr = recv_exact(sock, 4)
     (n,) = struct.unpack("!I", hdr)
     return json.loads(recv_exact(sock, n).decode())
+
 
 # ==============================================================================
 # 3. Validator Process (Runs Inside Isolated Network Namespace)
@@ -118,8 +158,16 @@ def run_validator(args):
 
     conn, _ = srv.accept()
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    # Register public key with leader
-    send_msg(conn, {"type": "PK", "vid": args.vid, "cohort": args.cohort, "alg": args.alg, "pk": pk.hex()})
+    send_msg(
+        conn,
+        {
+            "type": "PK",
+            "vid": args.vid,
+            "cohort": args.cohort,
+            "alg": args.alg,
+            "pk": pk.hex(),
+        },
+    )
 
     sigs_sent = 0
     while True:
@@ -138,38 +186,76 @@ def run_validator(args):
             payload = f"VOTE|{msg['v']}|{msg['phi']}|{msg['e']}|{msg['d']}".encode()
             sig = oqs.sign(sig_ptr, payload, sk)
             sigs_sent += 1
-            send_msg(conn, {
-                "type": "VOTE", "vid": args.vid, "cohort": args.cohort,
-                "v": msg["v"], "phi": msg["phi"], "e": msg["e"], "d": msg["d"], "sig": sig.hex(),
-            })
+            send_msg(
+                conn,
+                {
+                    "type": "VOTE",
+                    "vid": args.vid,
+                    "cohort": args.cohort,
+                    "v": msg["v"],
+                    "phi": msg["phi"],
+                    "e": msg["e"],
+                    "d": msg["d"],
+                    "sig": sig.hex(),
+                },
+            )
         elif mtype == "BLAME_REQ":
-            # Fast replica emits signed blame share upon Delta_fb* expiry
-            payload = f"FB|{msg['v']}|{msg['phi']}|{msg['e']}".encode()
+            # Fast replica emits signed blame share bound to high_qc upon Delta_fb* expiry
+            payload = f"FB|{msg['v']}|{msg['phi']}|{msg['e']}|{msg['high_qc']}".encode()
             sig = oqs.sign(sig_ptr, payload, sk)
             sigs_sent += 1
-            send_msg(conn, {
-                "type": "BLAME", "vid": args.vid, "cohort": args.cohort,
-                "v": msg["v"], "phi": msg["phi"], "e": msg["e"], "sig": sig.hex(),
-            })
+            send_msg(
+                conn,
+                {
+                    "type": "BLAME",
+                    "vid": args.vid,
+                    "cohort": args.cohort,
+                    "v": msg["v"],
+                    "phi": msg["phi"],
+                    "e": msg["e"],
+                    "high_qc": msg["high_qc"],
+                    "sig": sig.hex(),
+                },
+            )
         elif mtype == "FALLBACK_TRIGGER":
-            # Dormant reserve replica signs lazily only after receiving TC_fb trigger
+            # Dormant reserve replica verifies high_qc presence and signs lazily only upon TC_fb trigger
+            if not msg.get("high_qc"):
+                continue
             payload = f"VOTE|{msg['v']}|{msg['phi']}|{msg['e']}|{msg['d']}".encode()
             sig = oqs.sign(sig_ptr, payload, sk)
             sigs_sent += 1
-            send_msg(conn, {
-                "type": "VOTE", "vid": args.vid, "cohort": args.cohort,
-                "v": msg["v"], "phi": msg["phi"], "e": msg["e"], "d": msg["d"], "sig": sig.hex(),
-            })
+            send_msg(
+                conn,
+                {
+                    "type": "VOTE",
+                    "vid": args.vid,
+                    "cohort": args.cohort,
+                    "v": msg["v"],
+                    "phi": msg["phi"],
+                    "e": msg["e"],
+                    "d": msg["d"],
+                    "sig": sig.hex(),
+                },
+            )
 
     conn.close()
     srv.close()
     oqs.lib.OQS_SIG_free(sig_ptr)
+
 
 # ==============================================================================
 # 4. Linux ip netns + tc netem Topology Manager (80 ms RTT, 0.5% Loss, 100 Mbps)
 # ==============================================================================
 def sh(cmd, check=True):
     subprocess.run(cmd, shell=True, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cleanup_netns(n_nodes):
+    for i in range(n_nodes):
+        sh(f"ip netns del ns_v{i}", check=False)
+        sh(f"ip link del vh_{i}", check=False)
+    sh("ip link del br_bft", check=False)
+
 
 def setup_netns(n_nodes, rtt_ms=80, loss_pct=0.5, rate_mbit=100):
     cleanup_netns(n_nodes)
@@ -187,23 +273,30 @@ def setup_netns(n_nodes, rtt_ms=80, loss_pct=0.5, rate_mbit=100):
         sh(f"ip netns exec {ns} ip link set lo up")
         sh(f"ip netns exec {ns} ip addr add {ip} dev {v_ns}")
         sh(f"ip netns exec {ns} ip link set {v_ns} up")
-        # Apply symmetric OWD + jitter + packet loss + rate on both directions (total RTT = 2 * owd)
         netem = f"netem delay {owd:.1f}ms 2.0ms loss {loss_pct}% rate {rate_mbit}mbit"
         sh(f"tc qdisc add dev {v_host} root {netem}")
         sh(f"ip netns exec {ns} tc qdisc add dev {v_ns} root {netem}")
 
-def cleanup_netns(n_nodes):
-    for i in range(n_nodes):
-        sh(f"ip netns del ns_v{i}", check=False)
-        sh(f"ip link del vh_{i}", check=False)
-    sh("ip link del br_bft", check=False)
 
 # ==============================================================================
 # 5. Leader Orchestrator: Runs All 3 Live Scenarios
 # ==============================================================================
-def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
-                 rounds=20, kill_fast=0, delta_fb_ms=290.0,
-                 quarantine_round=None, quarantine_cohort=None, q_post=None, mode_a_shortfall=False):
+def run_scenario(
+    oqs,
+    lib_path,
+    name,
+    cohorts,
+    q_init,
+    fast_cohorts,
+    f_val,
+    rounds=20,
+    kill_fast=0,
+    delta_fb_ms=290.0,
+    quarantine_round=None,
+    quarantine_cohort=None,
+    q_post=None,
+    mode_a_shortfall=False,
+):
     N = sum(cnt for _, cnt in cohorts)
     setup_netns(N)
     procs, conns, pks, sig_ptrs, meta = [], {}, {}, {}, {}
@@ -216,18 +309,40 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
                 ip = f"10.77.0.{10 + vid}"
                 port = 19000 + vid
                 is_res = ci not in fast_cohorts
-                meta[vid] = {"ip": ip, "port": port, "cohort": ci, "alg": alg, "is_reserve": is_res}
+                meta[vid] = {
+                    "ip": ip,
+                    "port": port,
+                    "cohort": ci,
+                    "alg": alg,
+                    "is_reserve": is_res,
+                }
                 cmd = [
-                    "ip", "netns", "exec", f"ns_v{vid}", sys.executable, os.path.abspath(__file__),
-                    "--validator", "--liboqs", lib_path, "--vid", str(vid), "--cohort", str(ci),
-                    "--alg", alg, "--bind-ip", ip, "--port", str(port),
+                    "ip",
+                    "netns",
+                    "exec",
+                    f"ns_v{vid}",
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "--validator",
+                    "--liboqs",
+                    lib_path,
+                    "--vid",
+                    str(vid),
+                    "--cohort",
+                    str(ci),
+                    "--alg",
+                    alg,
+                    "--bind-ip",
+                    ip,
+                    "--port",
+                    str(port),
                 ]
                 if is_res:
                     cmd.append("--is-reserve")
                 procs.append(subprocess.Popen(cmd))
                 vid += 1
 
-        time.sleep(0.8)  # Allow validators to bind sockets
+        time.sleep(1.5)  # Allow all validator processes to generate keypairs and bind sockets
         for v in range(N):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -236,17 +351,18 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
             pks[v] = bytes.fromhex(reg["pk"])
             conns[v] = s
 
-        # Simulate f killed fast validators in Cohort 0
         killed = set(range(kill_fast))
         active_cohorts = set(range(len(cohorts)))
         cur_fast = set(fast_cohorts)
         q_cur = q_init
         epoch = 0
-        round_lats, qc_bytes_list = [], []
+        high_qc_id = "genesis_qc"
+        round_lats, qc_pre_bytes, qc_post_bytes = [], [], []
         quarantine_downtime_ms = 0.0
 
-        def send_and_collect(target_vids, msg_obj, expect_type, timeout_s=5.0):
+        def send_and_collect(target_vids, msg_obj, expect_type, timeout_s=10.0):
             results, lock = [], threading.Lock()
+
             def worker(v):
                 if v in killed:
                     return
@@ -259,26 +375,45 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
                             results.append(resp)
                 except Exception:
                     pass
+
             threads = [threading.Thread(target=worker, args=(v,)) for v in target_vids]
-            for t in threads: t.start()
-            for t in threads: t.join()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
             return results
 
         for rd in range(1, rounds + 1):
             t_rd0 = time.perf_counter()
             d = f"blk_{epoch}_{rd}"
             fast_vids = [v for v in range(N) if meta[v]["cohort"] in cur_fast]
-            res_vids = [v for v in range(N) if meta[v]["cohort"] in active_cohorts and meta[v]["cohort"] not in cur_fast]
+            res_vids = [
+                v
+                for v in range(N)
+                if meta[v]["cohort"] in active_cohorts and meta[v]["cohort"] not in cur_fast
+            ]
             n_fast = len(fast_vids)
             q_blame = min(q_cur, n_fast) - f_val
 
             for phi in (1, 2, 3):
-                # 1. Leader broadcasts PROPOSE to active fast cohorts (and reserve only if Mode A shortfall)
+                t_phi0 = time.perf_counter()
                 force_res = mode_a_shortfall and (n_fast < q_cur)
                 targets = fast_vids + (res_vids if force_res else [])
-                votes = send_and_collect(targets, {"type": "PROPOSE", "v": rd, "phi": phi, "e": epoch, "d": d, "force_reserve": force_res}, "VOTE")
+                votes = send_and_collect(
+                    targets,
+                    {
+                        "type": "PROPOSE",
+                        "v": rd,
+                        "phi": phi,
+                        "e": epoch,
+                        "d": d,
+                        "high_qc": high_qc_id,
+                        "force_reserve": force_res,
+                    },
+                    "VOTE",
+                )
 
-                # Active-digest deduplication + real liboqs verification
+                # Active-digest filtering + guarded deduplication after real liboqs verification
                 valid_votes, seen = [], set()
                 for u in votes:
                     uv = u["vid"]
@@ -291,22 +426,50 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
 
                 tc_bytes = 0
                 if len(valid_votes) < q_cur:
-                    # Sub-view timer Delta_fb* expiry -> collect real blame shares -> form TC_fb -> trigger lazy reserve
-                    elapsed_ms = (time.perf_counter() - t_rd0) * 1000.0
+                    # Wait for per-phase sub-view timer Delta_fb* -> collect blames -> trigger lazy reserve
+                    elapsed_ms = (time.perf_counter() - t_phi0) * 1000.0
                     rem = max(0.0, (delta_fb_ms - elapsed_ms) / 1000.0)
                     if rem > 0:
                         time.sleep(rem)
-                    blames = send_and_collect(fast_vids, {"type": "BLAME_REQ", "v": rd, "phi": phi, "e": epoch}, "BLAME")
-                    valid_blames = []
+                    blames = send_and_collect(
+                        fast_vids,
+                        {
+                            "type": "BLAME_REQ",
+                            "v": rd,
+                            "phi": phi,
+                            "e": epoch,
+                            "high_qc": high_qc_id,
+                        },
+                        "BLAME",
+                    )
+                    valid_blames, seen_fb = [], set()
                     for b in blames:
-                        bp = f"FB|{rd}|{phi}|{epoch}".encode()
-                        if oqs.verify(sig_ptrs[b["cohort"]], bp, bytes.fromhex(b["sig"]), pks[b["vid"]]):
+                        bv = b["vid"]
+                        if bv in seen_fb:
+                            continue
+                        bp = f"FB|{rd}|{phi}|{epoch}|{high_qc_id}".encode()
+                        if oqs.verify(sig_ptrs[b["cohort"]], bp, bytes.fromhex(b["sig"]), pks[bv]):
+                            seen_fb.add(bv)
                             valid_blames.append(b)
-                    assert len(valid_blames) >= q_blame, f"Blame quorum failed: {len(valid_blames)} < {q_blame}"
+                    assert len(valid_blames) >= q_blame, (
+                        f"Blame quorum failed in {name} rd={rd} phi={phi}: "
+                        f"{len(valid_blames)} < {q_blame}"
+                    )
                     tc_bytes = sum(len(bytes.fromhex(b["sig"])) + 8 for b in valid_blames[:q_blame])
 
-                    # Lazy reserve signing triggered by TC_fb
-                    rvotes = send_and_collect(res_vids, {"type": "FALLBACK_TRIGGER", "v": rd, "phi": phi, "e": epoch, "d": d}, "VOTE")
+                    # Lazy reserve signing triggered by TC_fb + high_qc
+                    rvotes = send_and_collect(
+                        res_vids,
+                        {
+                            "type": "FALLBACK_TRIGGER",
+                            "v": rd,
+                            "phi": phi,
+                            "e": epoch,
+                            "d": d,
+                            "high_qc": high_qc_id,
+                        },
+                        "VOTE",
+                    )
                     for u in rvotes:
                         uv = u["vid"]
                         if u["d"] != d or uv in seen:
@@ -316,9 +479,15 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
                             seen.add(uv)
                             valid_votes.append(u)
 
-                assert len(valid_votes) >= q_cur, f"QC failed in {name} rd={rd} phi={phi}: {len(valid_votes)} < {q_cur}"
+                assert len(valid_votes) >= q_cur, (
+                    f"QC failed in {name} rd={rd} phi={phi}: {len(valid_votes)} < {q_cur}"
+                )
                 qc_b = 128 + sum(len(bytes.fromhex(u["sig"])) + 8 for u in valid_votes[:q_cur]) + tc_bytes
-                qc_bytes_list.append(qc_b)
+                if epoch == 0:
+                    qc_pre_bytes.append(qc_b)
+                else:
+                    qc_post_bytes.append(qc_b)
+                high_qc_id = f"qc_{epoch}_{rd}_{phi}"
 
             round_lats.append((time.perf_counter() - t_rd0) * 1000.0)
 
@@ -344,13 +513,21 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
             conns[v].close()
 
         arr = np.array(round_lats, dtype=float)
-        med = round(float(np.median(arr)), 2)
-        iqr = round(float(np.percentile(arr, 75) - np.percentile(arr, 25)), 2)
-        p95 = round(float(np.percentile(arr, 95)), 2)
+        pre_med_b = float(np.median(qc_pre_bytes)) if qc_pre_bytes else 0.0
+        post_med_b = float(np.median(qc_post_bytes)) if qc_post_bytes else 0.0
         return {
-            "scenario": name, "rounds": rounds, "n_nodes": N, "q_init": q_init, "q_final": q_cur,
-            "qc_kib_med": round(float(np.median(qc_bytes_list)) / 1024.0, 2),
-            "round_med_ms": med, "round_iqr_ms": iqr, "round_p95_ms": p95,
+            "scenario": name,
+            "rounds": rounds,
+            "n_nodes": N,
+            "q_init": q_init,
+            "q_final": q_cur,
+            "qc_pre_kib_med": round(pre_med_b / 1024.0, 2),
+            "qc_pre_bytes_med": int(round(pre_med_b)),
+            "qc_post_kib_med": round(post_med_b / 1024.0, 2) if qc_post_bytes else "",
+            "qc_post_bytes_med": int(round(post_med_b)) if qc_post_bytes else "",
+            "round_med_ms": round(float(np.median(arr)), 2),
+            "round_iqr_ms": round(float(np.percentile(arr, 75) - np.percentile(arr, 25)), 2),
+            "round_p95_ms": round(float(np.percentile(arr, 95)), 2),
             "reserve_sigs_sent": reserve_sigs_sent,
             "quarantine_downtime_ms": round(quarantine_downtime_ms, 3),
         }
@@ -360,6 +537,7 @@ def run_scenario(oqs, lib_path, name, cohorts, q_init, fast_cohorts, f_val,
         for ptr in sig_ptrs.values():
             oqs.lib.OQS_SIG_free(ptr)
         cleanup_netns(N)
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -382,34 +560,77 @@ def main():
     mayo = oqs.resolve(["MAYO-3"])
     mldsa = oqs.resolve(["ML-DSA-65"])
     slhf = oqs.resolve(["SLH_DSA_PURE_SHA2_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"])
-    # Prefer SDitH if enabled in liboqs 0.17.0, else fallback to Falcon-1024 / MQOM
-    c3 = oqs.resolve(["SDitH", "MQOM", "Falcon-1024", "FN-DSA"])
+    # Enforce algebraically independent code-based SDitH cohort (no lattice fallback)
+    c3 = oqs.resolve([
+        "SDitH3-L3-gf2-fast",
+        "SDitH3-L3-gf2-short",
+        "SDitH-L3-gf2-fast",
+        "SDitH3-L3",
+        "SDitH",
+    ])
     print(f"Resolved liboqs 0.17.0 algorithms: V1={mayo}, V2={mldsa}, V3/C3={c3}, Reserve={slhf}")
+    for lbl, alg in [("V1", mayo), ("V2", mldsa), ("V3/C3", c3), ("Reserve", slhf)]:
+        pk_b, sig_b = oqs.alg_sizes(alg)
+        print(f"  {lbl:7s} ({alg}): PK={pk_b} B, Sig_max={sig_b} B")
 
     rows = []
+
     # Scenario 1: ResK3 Fault-Free (f=2, N=12, q=10, reserve_sigs_sent MUST be 0)
-    r1 = run_scenario(oqs, args.liboqs, "ResK3_Normal_f2", [(mayo, 5), (mldsa, 5), (slhf, 2)],
-                      q_init=10, fast_cohorts={0, 1}, f_val=2, rounds=15, kill_fast=0)
+    r1 = run_scenario(
+        oqs,
+        args.liboqs,
+        "ResK3_Normal_f2",
+        [(mayo, 5), (mldsa, 5), (slhf, 2)],
+        q_init=10,
+        fast_cohorts={0, 1},
+        f_val=2,
+        rounds=15,
+        kill_fast=0,
+    )
     assert r1["reserve_sigs_sent"] == 0, "Dormant reserve signed during fault-free run!"
-    rows.append(r1); print("Scenario 1 PASS:", r1)
+    rows.append(r1)
+    print("Scenario 1 PASS:", r1)
 
     # Scenario 2: ResK3 Blame-Attested Fallback (f=2 fast nodes killed -> TC_fb -> lazy V3 signs)
-    r2 = run_scenario(oqs, args.liboqs, "ResK3_Fallback_f2", [(mayo, 5), (mldsa, 5), (slhf, 2)],
-                      q_init=10, fast_cohorts={0, 1}, f_val=2, rounds=15, kill_fast=2, delta_fb_ms=290.0)
+    r2 = run_scenario(
+        oqs,
+        args.liboqs,
+        "ResK3_Fallback_f2",
+        [(mayo, 5), (mldsa, 5), (slhf, 2)],
+        q_init=10,
+        fast_cohorts={0, 1},
+        f_val=2,
+        rounds=15,
+        kill_fast=2,
+        delta_fb_ms=290.0,
+    )
     assert r2["reserve_sigs_sent"] > 0, "Lazy reserve did not participate in fallback!"
-    rows.append(r2); print("Scenario 2 PASS:", r2)
+    rows.append(r2)
+    print("Scenario 2 PASS:", r2)
 
     # Scenario 3: Live Round-40 Elastic K=4 Quarantine (f=2, N=16->12, q=12->8 Mode B, 50 rounds)
-    r3 = run_scenario(oqs, args.liboqs, "ElasticK4_Quarantine_Rd40", [(mayo, 4), (mldsa, 4), (c3, 4), (slhf, 4)],
-                      q_init=12, fast_cohorts={0, 1, 2}, f_val=2, rounds=50,
-                      quarantine_round=40, quarantine_cohort=1, q_post=8)
-    rows.append(r3); print("Scenario 3 PASS:", r3)
+    r3 = run_scenario(
+        oqs,
+        args.liboqs,
+        "ElasticK4_Quarantine_Rd40",
+        [(mayo, 4), (mldsa, 4), (c3, 4), (slhf, 4)],
+        q_init=12,
+        fast_cohorts={0, 1, 2},
+        f_val=2,
+        rounds=50,
+        quarantine_round=40,
+        quarantine_cohort=1,
+        q_post=8,
+    )
+    rows.append(r3)
+    print("Scenario 3 PASS:", r3)
 
     with open(args.out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
     print(f"Saved {args.out}")
+
 
 if __name__ == "__main__":
     main()
